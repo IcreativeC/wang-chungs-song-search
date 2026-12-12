@@ -7,6 +7,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { standardize, fold, CHAR_MAP } from "./normalize.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA = join(__dirname, "..", "data", "songlist.json");
@@ -14,10 +15,21 @@ const DATA = join(__dirname, "..", "data", "songlist.json");
 const OUT = join(__dirname, "..", "docs", "index.html");
 
 const rows = JSON.parse(readFileSync(DATA, "utf8"));
-// Compact form: [number, artist, title] to shrink the embedded payload.
-const compact = rows.map((r) => [r.number, r.artist, r.title]);
+// Standardize names and group rows into unique songs (see normalize.mjs).
+const { groups } = standardize(rows);
+const songs = groups.filter((g) => !g.placeholder);
+// Compact form per song: [artist, title, extra search words, [numbers newest-first], [notes] | 0]
+const compact = songs.map((g) => {
+  const notes = g.versions.map((v) => v[1]);
+  return [g.artist, g.title, g.extra, g.versions.map((v) => v[0]), notes.some(Boolean) ? notes : 0];
+});
+const blank = groups.filter((g) => g.placeholder).map((g) => g.versions[0][0]);
 // Escape "<" so a stray "</script>" inside any title can't break the data block.
 const dataJson = JSON.stringify(compact).replace(/</g, "\\u003c");
+const blankJson = JSON.stringify(blank);
+const pageJs = readFileSync(join(__dirname, "page.js"), "utf8");
+if (pageJs.includes("</script")) throw new Error("page.js must not contain a closing script tag");
+const foldJs = "var CHAR_MAP = " + JSON.stringify(CHAR_MAP) + ";\n" + fold.toString();
 
 const html = `<!doctype html>
 <html lang="en">
@@ -90,6 +102,21 @@ const html = `<!doctype html>
   }
   li.row .artist { font-weight: 700; font-size: 15.5px; }
   li.row .title { color: #cfcfd6; font-size: 14.5px; }
+  li.row .note, .vnote { color: var(--muted); font-size: 12.5px; }
+  li.row.multi { padding-bottom: 8px; }
+  button.ver {
+    grid-column: 2; justify-self: start; margin-top: 4px;
+    background: transparent; border: 1px solid var(--line); border-radius: 999px;
+    color: var(--muted); font-size: 12px; padding: 4px 10px; cursor: pointer;
+    display: inline-flex; gap: 8px; align-items: center;
+  }
+  button.ver:hover, button.ver[aria-expanded="true"] { border-color: var(--gold-dim); color: var(--text); }
+  button.ver .chev { color: var(--gold); }
+  ul.vers { grid-column: 1 / -1; list-style: none; margin: 8px 0 2px; padding: 8px 0 0; border-top: 1px dashed var(--line); }
+  ul.vers li { display: grid; grid-template-columns: 64px 1fr; gap: 14px; align-items: baseline; padding: 4px 0; }
+  ul.vers .vnum { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 13px; color: var(--gold-dim); text-align: center; }
+  ul.vers li:first-child .vnum { color: var(--gold); }
+  ul.vers li.hit { background: rgba(232,176,75,.10); border-radius: 6px; }
   mark { background: rgba(232,176,75,.28); color: #fff; border-radius: 3px; padding: 0 1px; }
   .empty { text-align: center; color: var(--muted); padding: 46px 20px; }
   .empty .big { font-size: 40px; margin-bottom: 8px; }
@@ -102,7 +129,7 @@ const html = `<!doctype html>
   <header>
     <div class="brand">Wang Chung's Karaoke</div>
     <h1>Song Search</h1>
-    <p class="sub">Search by artist, song title, or song number</p>
+    <p class="sub">Search by artist, song title, or song number. The number shown is the newest version.</p>
   </header>
 
   <div class="searchbar">
@@ -118,150 +145,14 @@ const html = `<!doctype html>
   <ul id="results"></ul>
   <div class="more" id="more"></div>
 
-  <footer>Prototype · <span id="count"></span> songs · data exported from wangchungs.com</footer>
+  <footer>Prototype · <span id="count"></span> songs · <span id="count2"></span> catalog numbers · data exported from wangchungs.com ${new Date().toLocaleDateString("en-CA")}</footer>
 </div>
 
 <script id="data" type="application/json">${dataJson}</script>
+<script id="blank" type="application/json">${blankJson}</script>
 <script>
-(function () {
-  var DATA = JSON.parse(document.getElementById("data").textContent);
-  var LIMIT = 300; // max rows rendered per search (prototype-friendly, stays fast)
-
-  // Pre-lowercase haystacks once for speed. cols: 0=number 1=artist 2=title
-  var HAY = DATA.map(function (r) {
-    return (r[1] + " " + r[2] + " " + r[0]).toLowerCase();
-  });
-
-  var qEl = document.getElementById("q");
-  var clearEl = document.getElementById("clear");
-  var metaEl = document.getElementById("meta");
-  var resEl = document.getElementById("results");
-  var moreEl = document.getElementById("more");
-  document.getElementById("count").textContent = DATA.length.toLocaleString();
-
-  function score(row, hay, q, tokens) {
-    var artist = row[1].toLowerCase(), title = row[2].toLowerCase(), num = row[0].toLowerCase();
-    var s = 0;
-    if (artist === q || title === q || num === q) s += 1000;
-    if (artist.indexOf(q) === 0) s += 400;
-    if (title.indexOf(q) === 0) s += 380;
-    if (num.indexOf(q) === 0) s += 360;
-    if ((" " + artist).indexOf(" " + q) >= 0) s += 120; // word-start in artist
-    if ((" " + title).indexOf(" " + q) >= 0) s += 110;  // word-start in title
-    // reward tokens hitting word boundaries
-    for (var i = 0; i < tokens.length; i++) {
-      if ((" " + hay).indexOf(" " + tokens[i]) >= 0) s += 20;
-    }
-    s -= title.length * 0.02; // gentle tiebreak toward shorter titles
-    return s;
-  }
-
-  function esc(str) {
-    return str.replace(/[&<>]/g, function (c) {
-      return c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;";
-    });
-  }
-  function highlight(text, tokens) {
-    // Case-insensitive highlight via indexOf (no regex, no escaping headaches).
-    var lower = text.toLowerCase();
-    var ranges = [];
-    for (var i = 0; i < tokens.length; i++) {
-      var tk = tokens[i];
-      if (!tk) continue;
-      var from = 0, idx;
-      while ((idx = lower.indexOf(tk, from)) !== -1) {
-        ranges.push([idx, idx + tk.length]);
-        from = idx + tk.length;
-      }
-    }
-    if (!ranges.length) return esc(text);
-    ranges.sort(function (a, b) { return a[0] - b[0]; });
-    var merged = [ranges[0].slice()];
-    for (var j = 1; j < ranges.length; j++) {
-      var last = merged[merged.length - 1];
-      if (ranges[j][0] <= last[1]) last[1] = Math.max(last[1], ranges[j][1]);
-      else merged.push(ranges[j].slice());
-    }
-    var out = "", pos = 0;
-    for (var m = 0; m < merged.length; m++) {
-      out += esc(text.slice(pos, merged[m][0]));
-      out += "<mark>" + esc(text.slice(merged[m][0], merged[m][1])) + "</mark>";
-      pos = merged[m][1];
-    }
-    return out + esc(text.slice(pos));
-  }
-
-  function render(matches, tokens, total) {
-    if (total === 0) {
-      resEl.innerHTML = "";
-      moreEl.textContent = "";
-      metaEl.innerHTML = "";
-      resEl.innerHTML =
-        '<div class="empty"><div class="big">🎤</div>No songs match that search.<br>Try fewer or different words.</div>';
-      return;
-    }
-    metaEl.innerHTML = "<b>" + total.toLocaleString() + "</b> " + (total === 1 ? "match" : "matches");
-    var html = "";
-    for (var i = 0; i < matches.length; i++) {
-      var r = matches[i];
-      html +=
-        '<li class="row"><span class="num">' + esc(r[0]) + "</span>" +
-        '<span class="artist">' + highlight(r[1], tokens) + "</span>" +
-        '<span class="title">' + highlight(r[2], tokens) + "</span></li>";
-    }
-    resEl.innerHTML = html;
-    moreEl.textContent = total > matches.length
-      ? "Showing top " + matches.length + " of " + total.toLocaleString() + " — keep typing to narrow it down."
-      : "";
-  }
-
-  function browse() {
-    // Empty state: show a small sample so the page never looks broken.
-    metaEl.innerHTML = "<b>" + DATA.length.toLocaleString() + "</b> songs available — start typing to search";
-    var html = "";
-    for (var i = 0; i < 25; i++) {
-      var r = DATA[i];
-      html +=
-        '<li class="row"><span class="num">' + esc(r[0]) + "</span>" +
-        '<span class="artist">' + esc(r[1]) + "</span>" +
-        '<span class="title">' + esc(r[2]) + "</span></li>";
-    }
-    resEl.innerHTML = html;
-    moreEl.textContent = "";
-  }
-
-  function search() {
-    var q = qEl.value.trim().toLowerCase();
-    clearEl.style.display = qEl.value ? "block" : "none";
-    if (!q) { browse(); return; }
-    var tokens = q.split(/\\s+/).filter(Boolean);
-    var hits = [];
-    for (var i = 0; i < DATA.length; i++) {
-      var hay = HAY[i], ok = true;
-      for (var t = 0; t < tokens.length; t++) {
-        if (hay.indexOf(tokens[t]) === -1) { ok = false; break; }
-      }
-      if (ok) hits.push(i);
-    }
-    hits.sort(function (a, b) {
-      return score(DATA[b], HAY[b], q, tokens) - score(DATA[a], HAY[a], q, tokens);
-    });
-    var top = [];
-    for (var k = 0; k < hits.length && k < LIMIT; k++) top.push(DATA[hits[k]]);
-    render(top, tokens, hits.length);
-  }
-
-  var timer = null;
-  qEl.addEventListener("input", function () {
-    clearTimeout(timer);
-    timer = setTimeout(search, 110);
-  });
-  clearEl.addEventListener("click", function () {
-    qEl.value = ""; qEl.focus(); search();
-  });
-
-  browse();
-})();
+${foldJs}
+${pageJs}
 </script>
 </body>
 </html>
@@ -270,4 +161,4 @@ const html = `<!doctype html>
 mkdirSync(dirname(OUT), { recursive: true });
 writeFileSync(OUT, html);
 const kb = Math.round(Buffer.byteLength(html) / 1024);
-console.log(`Wrote ${OUT} (${kb} KB, ${rows.length} songs embedded)`);
+console.log(`Wrote ${OUT} (${kb} KB, ${songs.length} songs / ${rows.length} catalog rows embedded)`);

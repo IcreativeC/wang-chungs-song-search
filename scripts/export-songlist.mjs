@@ -33,8 +33,17 @@ async function getAuthToken() {
   if (!res.ok) throw new Error(`Failed to load songs page: HTTP ${res.status}`);
   const html = await res.text();
   const m = html.match(/"Authorization":"([^"]+)"/);
-  if (!m) throw new Error("Could not find Authorization token in page HTML");
-  return m[1];
+  if (m) return m[1];
+  // Since late 2026 the page no longer inlines the token; Wix serves visitor
+  // app instances from this endpoint instead, and any app's instance is accepted.
+  const t = await fetch("https://www.wangchungs.com/_api/v1/access-tokens", {
+    headers: { "User-Agent": "Mozilla/5.0 (song-export)" },
+  });
+  if (!t.ok) throw new Error(`access-tokens endpoint: HTTP ${t.status}`);
+  const apps = (await t.json()).apps ?? {};
+  const inst = Object.values(apps).map((a) => a.instance).find(Boolean);
+  if (!inst) throw new Error("No app instance token found (page HTML or access-tokens)");
+  return inst;
 }
 
 async function queryPage(token, offset) {
